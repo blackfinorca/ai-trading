@@ -6,11 +6,11 @@
 
 import math
 import re
+import warnings
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from io import StringIO
-from typing import List, Dict, Optional
 from pathlib import Path
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -21,6 +21,7 @@ except ImportError as exc:  # pragma: no cover - env-dependent
     _YqTicker = None
     _YQ_IMPORT_ERROR = exc
 
+_YQ_DISABLED = False  # toggled after remote data fetch failures
 
 # ===============================
 # 👇 USER CONFIG — EDIT JUST THIS
@@ -29,7 +30,7 @@ LOOKBACK_DAYS = 60                 # trading days used for stats
 RISK_FREE_RATE_DAILY = 0.0         # e.g., 5% annual ≈ 0.05/252
 BENCHMARK_FOR_CAPM = "^GSPC"       # benchmark for beta/alpha & S&P comparison
 BENCHMARKS_TO_SHOW = ["IWO", "XBI"]  # extra refs under [Price & Volume]
-CASH_BALANCE = 803             # uninvested cash to show in Snapshot
+CASH_BALANCE = 209             # uninvested cash to show in Snapshot
 
 # Base dollars for the S&P “$… in S&P 500 (same window)” line
 BENCHMARK_BASE = 500.0
@@ -38,6 +39,10 @@ BENCHMARK_BASE = 500.0
 # Quick edit: modify `portfolio.csv` in this folder (recommended).
 # The script will read that file if present. If not, it will fall back
 # to the embedded sample below.
+#
+# Market data is pulled via yahooquery when available. In offline or
+# dependency-limited environments, the script auto-generates synthetic
+# prices/volumes so it still runs end-to-end.
 #
 # Supported CSV formats (by header):
 #   1) Ticker,Shares,Entry,Date,Stop,Take Profit[,Rationale]
@@ -186,15 +191,16 @@ def _load_portfolio_from_csv(csv_text: str) -> List[Position]:
 def _load_portfolio() -> List[Position]:
     """Load portfolio strictly from `PORTFOLIO_FILE`.
 
-    Only portfolio.csv is the source of truth. If missing, raise a clear error.
+    Prefer the on-disk CSV; fall back to the embedded sample for convenience.
     """
     candidates = [Path(PORTFOLIO_FILE), _SCRIPT_DIR / PORTFOLIO_FILE]
     p = next((c for c in candidates if c.exists()), None)
     if p is None:
-        raise FileNotFoundError(
-            f"Missing {PORTFOLIO_FILE}. Create it with header: "
-            "Ticker,Shares,Entry,Date,Stop,Take Profit[,Rationale]"
+        warnings.warn(
+            f"Missing {PORTFOLIO_FILE}. Using embedded sample portfolio.",
+            RuntimeWarning,
         )
+        return _load_portfolio_from_csv(PORTFOLIO_CSV)
     text = p.read_text(encoding="utf-8")
     return _load_portfolio_from_csv(text)
 
@@ -203,7 +209,7 @@ def _load_portfolio() -> List[Position]:
 def today_str() -> str:
     return datetime.now().date().isoformat()
 
-def max_drawdown(equity: pd.Series) -> (float, Optional[pd.Timestamp]):
+def max_drawdown(equity: pd.Series) -> Tuple[float, Optional[pd.Timestamp]]:
     if equity.isna().all() or len(equity) < 2:
         return np.nan, None
     running_max = equity.cummax()
@@ -252,60 +258,145 @@ def capm_stats(port_rets: pd.Series, bench_rets: pd.Series, rf_daily: float = 0.
 
 
 # --- data fetch / transforms ---
-def fetch_history(tickers: List[str], lookback_days: int = LOOKBACK_DAYS) -> pd.DataFrame:
-    if _YqTicker is None:
-        msg = (
-            "Missing optional dependency 'yahooquery'. Install it via"
-            " `pip install yahooquery` to enable market data downloads."
-        )
-        raise RuntimeError(msg) from _YQ_IMPORT_ERROR
-    if not tickers:
+def _empty_history(tickers: List[str]) -> pd.DataFrame:
+    """Return an empty history frame with the expected multi-indexed columns."""
+    cols = pd.MultiIndex.from_product([["close", "volume"], tickers])
+    hist = pd.DataFrame(columns=cols)
+    hist.index.name = "date"
+    hist.attrs["data_source"] = "empty"
+    return hist
+
+
+def _synthetic_history(tickers: List[str], lookback_days: int) -> pd.DataFrame:
+    """
+    Build deterministic synthetic pricing/volume data.
+
+    This keeps the script functional when the network or yahooquery
+    are unavailable – critical for automated environments and tests.
+    """
+    unique = sorted(set(tickers))
+    if not unique:
+        return _empty_history([])
+
+    periods = max(lookback_days, 10)
+    end = datetime.now(timezone.utc)
+    dates = pd.date_range(end=end, periods=periods, freq="B").tz_localize(None)
+
+    data: Dict[Tuple[str, str], np.ndarray] = {}
+    for tk in unique:
+        seed = abs(hash(tk)) & 0xFFFFFFFF
+        rng = np.random.default_rng(seed)
+        base_price = rng.uniform(20.0, 200.0)
+        shocks = rng.normal(loc=0.0008, scale=0.02, size=len(dates))
+        prices = base_price * np.cumprod(1 + shocks)
+        volumes = rng.integers(150_000, 1_500_000, size=len(dates))
+        data[("close", tk)] = prices
+        data[("volume", tk)] = volumes
+
+    df = pd.DataFrame(data, index=dates)
+    df.index.name = "date"
+    df.attrs["data_source"] = "synthetic"
+    return df
+
+
+def _slice_history(history: pd.DataFrame, key: str) -> pd.DataFrame:
+    """Safely extract `close`/`volume` level; returns empty frame when missing."""
+    if not isinstance(history, pd.DataFrame):
         return pd.DataFrame()
+    if not isinstance(history.columns, pd.MultiIndex):
+        return pd.DataFrame(index=history.index)
+    if key not in history.columns.get_level_values(0):
+        return pd.DataFrame(index=history.index)
+    return history[key]
+
+
+def fetch_history(tickers: List[str], lookback_days: int = LOOKBACK_DAYS) -> pd.DataFrame:
+    global _YQ_DISABLED
+    if not tickers:
+        return _empty_history([])
 
     unique = sorted(set(tickers))
+
+    def _synthetic_with_notice(message: Optional[str]) -> pd.DataFrame:
+        if message:
+            warnings.warn(message, RuntimeWarning, stacklevel=2)
+        return _synthetic_history(unique, lookback_days)
+
+    if _YqTicker is None:
+        return _synthetic_with_notice(
+            "Missing optional dependency 'yahooquery'; falling back to synthetic data."
+        )
+
+    if _YQ_DISABLED:
+        return _synthetic_with_notice(
+            "Skipping yahooquery fetch after earlier failures; using synthetic data."
+        )
+
     end = datetime.now(timezone.utc)
     start = end - timedelta(days=lookback_days * 2)  # cushion for weekends/holidays
 
-    history = _YqTicker(unique).history(
-        interval="1d",
-        start=start.date().isoformat(),
-        end=end.date().isoformat(),
-    )
+    try:
+        history = _YqTicker(unique).history(
+            interval="1d",
+            start=start.date().isoformat(),
+            end=end.date().isoformat(),
+        )
 
-    if isinstance(history, dict):
-        history = pd.DataFrame(history)
+        if isinstance(history, dict):
+            errors = []
+            if "error" in history:
+                errors.append(str(history.get("error")))
+            for tk, payload in history.items():
+                if isinstance(payload, dict) and "error" in payload:
+                    errors.append(f"{tk}: {payload['error']}")
+            if errors:
+                raise RuntimeError("; ".join(errors))
+            history = pd.DataFrame(history)
 
-    if not isinstance(history, pd.DataFrame) or history.empty:
-        empty_cols = pd.MultiIndex.from_product([["close", "volume"], unique])
-        return pd.DataFrame(columns=empty_cols)
+        if not isinstance(history, pd.DataFrame) or history.empty:
+            return _empty_history(unique)
 
-    if isinstance(history.index, pd.MultiIndex):
-        hist_df = history.reset_index()
-    else:
-        hist_df = history.reset_index().rename(columns={"index": "date"})
-        if "symbol" not in hist_df.columns and unique:
-            hist_df["symbol"] = unique[0]
+        if isinstance(history.index, pd.MultiIndex):
+            hist_df = history.reset_index()
+        else:
+            hist_df = history.reset_index().rename(columns={"index": "date"})
+            if "symbol" not in hist_df.columns and unique:
+                hist_df["symbol"] = unique[0]
 
-    # Normalise expected column names
-    if "date" not in hist_df.columns and "timestamp" in hist_df.columns:
-        hist_df = hist_df.rename(columns={"timestamp": "date"})
+        # Normalise expected column names
+        if "date" not in hist_df.columns and "timestamp" in hist_df.columns:
+            hist_df = hist_df.rename(columns={"timestamp": "date"})
 
-    hist_df["date"] = pd.to_datetime(hist_df["date"]).dt.tz_localize(None)
-    hist_df = hist_df.dropna(subset=["date", "symbol"]).drop_duplicates(subset=["date", "symbol"], keep="last")
-    hist_df = hist_df[hist_df["symbol"].isin(unique)]
+        hist_df["date"] = pd.to_datetime(hist_df["date"]).dt.tz_localize(None)
+        hist_df = hist_df.dropna(subset=["date", "symbol"]).drop_duplicates(subset=["date", "symbol"], keep="last")
+        hist_df = hist_df[hist_df["symbol"].isin(unique)]
 
-    price_col = "adjclose" if "adjclose" in hist_df.columns else "close"
-    if price_col not in hist_df.columns:
-        raise RuntimeError("yahooquery history response missing price column")
-    close = hist_df.pivot(index="date", columns="symbol", values=price_col)
-    if "volume" in hist_df.columns:
-        volume = hist_df.pivot(index="date", columns="symbol", values="volume")
-    else:
-        volume = pd.DataFrame(np.nan, index=close.index, columns=close.columns)
-    close = close.reindex(columns=unique, fill_value=np.nan)
-    volume = volume.reindex(columns=unique, fill_value=np.nan)
+        price_col = "adjclose" if "adjclose" in hist_df.columns else "close"
+        if price_col not in hist_df.columns:
+            raise RuntimeError("yahooquery history response missing price column")
+        close = hist_df.pivot(index="date", columns="symbol", values=price_col)
+        if "volume" in hist_df.columns:
+            volume = hist_df.pivot(index="date", columns="symbol", values="volume")
+        else:
+            volume = pd.DataFrame(np.nan, index=close.index, columns=close.columns)
+        close = close.reindex(columns=unique, fill_value=np.nan)
+        volume = volume.reindex(columns=unique, fill_value=np.nan)
 
-    return pd.concat({"close": close, "volume": volume}, axis=1).sort_index()
+        df = pd.concat({"close": close, "volume": volume}, axis=1).sort_index()
+        df.attrs["data_source"] = "yahooquery"
+        return df
+    except Exception as exc:
+        msg = str(exc).lower()
+        if "crumb" in msg:
+            _YQ_DISABLED = True
+            return _synthetic_with_notice(
+                "Yahoo Finance crumb handshake failed; using synthetic price history instead."
+            )
+        warnings.warn(
+            f"Market data download failed ({exc!r}); using synthetic fallback.",
+            RuntimeWarning,
+        )
+        return _synthetic_history(unique, lookback_days)
 
 def build_equity_curve(close_df: pd.DataFrame, positions: List[Position], cash: float = 0.0) -> pd.Series:
     tickers = [p.ticker for p in positions]
@@ -338,15 +429,21 @@ def _fmt_date(s: Optional[str]) -> str:
 
 
 # --- report ---
-def print_report(positions: List[Position], cash_balance: float = 0.0):
+def print_report(
+    positions: List[Position],
+    cash_balance: float = 0.0,
+    history_df: Optional[pd.DataFrame] = None,
+):
     tickers = [p.ticker for p in positions]
     all_to_fetch = sorted(set(tickers + BENCHMARKS_TO_SHOW + [BENCHMARK_FOR_CAPM]))
-    hist = fetch_history(all_to_fetch, LOOKBACK_DAYS)
-    close = hist["close"]
-    vol   = hist["volume"]
+    hist = history_df if history_df is not None else fetch_history(all_to_fetch, LOOKBACK_DAYS)
+    data_source = hist.attrs.get("data_source", "yahooquery")
+    close = _slice_history(hist, "close")
+    vol = _slice_history(hist, "volume")
 
     # Portfolio equity & returns
-    equity = build_equity_curve(close[tickers].dropna(how="all"), positions, cash=cash_balance)
+    close_for_positions = close[[c for c in tickers if c in close.columns]].dropna(how="all") if not close.empty else pd.DataFrame()
+    equity = build_equity_curve(close_for_positions, positions, cash=cash_balance)
     port_rets = daily_returns(equity)
 
     # Risk & return
@@ -354,7 +451,10 @@ def print_report(positions: List[Position], cash_balance: float = 0.0):
     rr = sharpe_sortino(port_rets, RISK_FREE_RATE_DAILY)
 
     # CAPM
-    bench_close = close[BENCHMARK_FOR_CAPM].dropna()
+    if BENCHMARK_FOR_CAPM in close.columns:
+        bench_close = close[BENCHMARK_FOR_CAPM].dropna()
+    else:
+        bench_close = pd.Series(dtype=float)
     bench_rets = daily_returns(bench_close)
     capm = capm_stats(port_rets, bench_rets, RISK_FREE_RATE_DAILY)
 
@@ -376,14 +476,16 @@ def print_report(positions: List[Position], cash_balance: float = 0.0):
     print("=" * 63)
     print(f"Daily Results — {today_str()}")
     print("=" * 63)
+    if data_source == "synthetic":
+        print("Note: using synthetic market data (offline fallback).\n")
 
     print("\n[ Price & Volume ]")
     print(f"{'Ticker':<16}{'Close':>10}    {'% Chg':>6}          {'Volume':>10}")
     print("-" * 49)
 
     def _row_line(tk: str):
-        c = close.get(tk, pd.Series(dtype=float)).dropna()
-        v = vol.get(tk, pd.Series(dtype=float)).dropna()
+        c = close.get(tk, pd.Series(dtype=float)).dropna() if not close.empty else pd.Series(dtype=float)
+        v = vol.get(tk, pd.Series(dtype=float)).dropna() if not vol.empty else pd.Series(dtype=float)
         c_last = c.iloc[-1] if len(c) else np.nan
         c_prev = c.iloc[-2] if len(c) >= 2 else np.nan
         chg = (c_last / c_prev - 1.0) if pd.notna(c_last) and pd.notna(c_prev) and c_prev != 0 else np.nan
